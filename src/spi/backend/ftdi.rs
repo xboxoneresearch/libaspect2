@@ -40,6 +40,8 @@ pub struct FtdiBackend {
     cached_pins: SpiPin,
 }
 
+const WRITE_TRANSACTION_BYTES: usize = 19;
+
 impl FtdiBackend {
     /// Create a new FTDI backend with the specified device
     pub fn new(dev: Ft4232h) -> Self {
@@ -67,6 +69,36 @@ impl FtdiBackend {
     /// Return cached GPIO state (no USB round-trip).
     fn get_data_bits(&self) -> SpiPin {
         self.cached_pins
+    }
+
+    /// One SPI write transaction: chip select, WRITE, register address, 32-bit word.
+    /// The MPSSE commands for it take WRITE_TRANSACTION_BYTES bytes.
+    fn write_register_command(bits: SpiPin, register: u8, data: u32) -> Vec<u8> {
+        MpsseCmdBuilder::new()
+            .set_gpio_lower((bits & !SpiPin::SS_N).bits(), Self::pin_directions().bits())
+            .clock_bits_out(
+                libftd2xx::ClockBitsOut::LsbNeg,
+                TransferOp::Write.bits(),
+                TransferOp::bit_length(),
+            )
+            .clock_bits_out(libftd2xx::ClockBitsOut::LsbNeg, register, Register::bit_length())
+            .clock_data_out(libftd2xx::ClockDataOut::LsbNeg, &data.to_le_bytes())
+            .set_gpio_lower((bits | SpiPin::SS_N).bits(), Self::pin_directions().bits())
+            .as_slice()
+            .to_vec()
+    }
+
+    /// The bus sees one write transaction per 4-byte word, as with write_register.
+    /// Sending them as one USB transfer avoids a USB round trip per word.
+    fn write_data_command(bits: SpiPin, register: u8, buffer: &[u8]) -> Vec<u8> {
+        let words = buffer.len().div_ceil(4);
+        let mut command = Vec::with_capacity(words * WRITE_TRANSACTION_BYTES);
+        for chunk in buffer.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            command.extend(Self::write_register_command(bits, register, u32::from_le_bytes(word)));
+        }
+        command
     }
 
     /// Set GPIO pins to specific absolute state
@@ -129,28 +161,7 @@ impl GpioControl for FtdiBackend {
 impl SpiBackend for FtdiBackend {
     fn write_register<T: Into<u8>>(&mut self, register: T, data: u32) -> Result<(), Error> {
         let bits = self.get_data_bits();
-
-        let builder = MpsseCmdBuilder::new()
-            // Assert ChipSelect
-            .set_gpio_lower((bits & !SpiPin::SS_N).bits(), Self::pin_directions().bits())
-            // Send command bits (2 bits: WRITE = 0x2)
-            .clock_bits_out(
-                libftd2xx::ClockBitsOut::LsbNeg,
-                TransferOp::Write.bits(),
-                TransferOp::bit_length(),
-            )
-            // Send register address (8 bits)
-            .clock_bits_out(
-                libftd2xx::ClockBitsOut::LsbNeg,
-                register.into(),
-                Register::bit_length(),
-            )
-            // Send data (4 bytes, little-endian)
-            .clock_data_out(libftd2xx::ClockDataOut::LsbNeg, &data.to_le_bytes())
-            // Release ChipSelect
-            .set_gpio_lower((bits | SpiPin::SS_N).bits(), Self::pin_directions().bits());
-
-        self.dev.send(builder.as_slice())?;
+        self.dev.send(&Self::write_register_command(bits, register.into(), data))?;
         Ok(())
     }
 
@@ -233,12 +244,8 @@ impl SpiBackend for FtdiBackend {
     }
 
     fn write_data<T: Into<u8> + Copy>(&mut self, register: T, buffer: &[u8]) -> Result<(), Error> {
-        // Write in 4-byte words via individual register writes
-        for chunk in buffer.chunks(4) {
-            let mut word = [0u8; 4];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_register(register, u32::from_le_bytes(word))?;
-        }
+        let bits = self.get_data_bits();
+        self.dev.send(&Self::write_data_command(bits, register.into(), buffer))?;
         Ok(())
     }
 
@@ -405,6 +412,32 @@ impl Drop for FtdiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const IDLE_PINS: SpiPin = SpiPin::SS_N.union(SpiPin::EN_N).union(SpiPin::RST_N);
+
+    /// CS low, WRITE (2 bits), register (8 bits), 4 data bytes, CS high.
+    const WORD_0X04030201_TO_0X20: [u8; 19] = [
+        0x80, 0xa0, 0xab, 0x1b, 0x01, 0x02, 0x1b, 0x07, 0x20, 0x19, 0x03, 0x00, 0x01, 0x02, 0x03,
+        0x04, 0x80, 0xa8, 0xab,
+    ];
+
+    #[test]
+    fn test_write_register_command() {
+        assert_eq!(
+            FtdiBackend::write_register_command(IDLE_PINS, 0x20, 0x0403_0201),
+            WORD_0X04030201_TO_0X20
+        );
+    }
+
+    #[test]
+    fn test_write_data_is_one_transaction_per_word() {
+        let mut expected = WORD_0X04030201_TO_0X20.to_vec();
+        expected.extend(FtdiBackend::write_register_command(IDLE_PINS, 0x20, 0x0000_0605));
+        assert_eq!(
+            FtdiBackend::write_data_command(IDLE_PINS, 0x20, &[1, 2, 3, 4, 5, 6]),
+            expected
+        );
+    }
 
     #[test]
     fn test_pin_flags() {
