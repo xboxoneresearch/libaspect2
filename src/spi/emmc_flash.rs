@@ -667,10 +667,12 @@ impl<B: SpiBackend, C: ClockTrait + DelayNs + Clone> EmmcFlash<B, C> {
         // Command Complete
         self.poll_bit(Register::InterruptStatus, CMD_COMPLETE, true, true, Some(1000))?;
 
-        // Buffer Write Ready (bit 4)
-        self.poll_bit(Register::InterruptStatus, DATA_WRITE_READY, true, true, None)?;
-
-        self.backend.write_data(Register::DataFifo, buf)?;
+        // The controller buffers one block; Buffer Write Ready (bit 4) is set again for each.
+        for block in buf.chunks(BLOCK_SIZE) {
+            // The card may be busy with garbage collection between blocks.
+            self.poll_bit(Register::InterruptStatus, DATA_WRITE_READY, true, true, Some(5000))?;
+            self.backend.write_data(Register::DataFifo, block)?;
+        }
 
         // Transfer Complete (bit 1)
         self.poll_bit(Register::InterruptStatus, TRANSFER_COMPLETE, true, true, Some(5000))?;
@@ -863,6 +865,75 @@ mod tests {
         reader.write_reg(Register::Argument, 0xDEAD_BEEF).unwrap();
         let value = reader.read_reg(Register::Argument).unwrap();
         assert_eq!(value, 0xDEAD_BEEF);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum BusOp {
+        Write { register: u8, data: u32 },
+        Read { register: u8 },
+        Data { register: u8, len: usize },
+    }
+
+    /// Reports every interrupt-status bit except errors and logs bus operations.
+    struct RecordingBackend {
+        log: Vec<BusOp>,
+    }
+
+    impl SpiBackend for RecordingBackend {
+        fn write_register<T: Into<u8>>(&mut self, register: T, data: u32) -> Result<(), Error> {
+            self.log.push(BusOp::Write { register: register.into(), data });
+            Ok(())
+        }
+
+        fn read_register<T: Into<u8>>(&mut self, register: T) -> Result<u32, Error> {
+            let register = register.into();
+            self.log.push(BusOp::Read { register });
+            Ok(if register == Register::InterruptStatus.into() { 0x7fff } else { 0 })
+        }
+
+        fn read_data<T: Into<u8>>(&mut self, _register: T, buffer: &mut [u8]) -> Result<(), Error> {
+            buffer.fill(0);
+            Ok(())
+        }
+
+        fn write_data<T: Into<u8> + Copy>(&mut self, register: T, buffer: &[u8]) -> Result<(), Error> {
+            self.log.push(BusOp::Data { register: register.into(), len: buffer.len() });
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn initialize(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn set_spi_clock_khz(&mut self, _freq_khz: u32) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_write_pages_waits_for_buffer_before_each_block() {
+        let backend = RecordingBackend { log: Vec::new() };
+        let mut flash = EmmcFlash::new(backend, MockClock);
+
+        flash.write_pages(0, &[0u8; 3 * BLOCK_SIZE], 3).unwrap();
+
+        let log = &flash.backend.log;
+        let ready_clear = BusOp::Write {
+            register: Register::InterruptStatus.into(),
+            data: 1 << DATA_WRITE_READY,
+        };
+        let block = BusOp::Data { register: Register::DataFifo.into(), len: BLOCK_SIZE };
+        let data: Vec<usize> = log.iter().enumerate()
+            .filter(|(_, op)| matches!(op, BusOp::Data { .. })).map(|(i, _)| i).collect();
+        assert_eq!(data.len(), 3);
+        for &i in &data {
+            assert_eq!(log[i], block);
+            assert_eq!(log[i - 1], ready_clear);
+        }
     }
 
     #[test]
