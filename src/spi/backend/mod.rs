@@ -9,6 +9,15 @@ pub mod eh;
 #[cfg(feature = "ftdi")]
 pub mod ftdi;
 
+/// One bus write for [`SpiBackend::write_then_read_register`].
+#[derive(Clone, Copy, Debug)]
+pub enum BusWrite<'a> {
+    /// A 32-bit register write, as [`SpiBackend::write_register`].
+    Register(u8, u32),
+    /// A bulk data write, as [`SpiBackend::write_data`].
+    Data(u8, &'a [u8]),
+}
+
 /// Common SPI backend trait
 ///
 /// This trait abstracts the low-level SPI operations needed for the eMMC protocol.
@@ -49,6 +58,23 @@ pub trait SpiBackend {
             self.write_register(register, u32::from_le_bytes(word))?;
         }
         Ok(())
+    }
+
+    /// Perform `writes` in order, then read `register`. The bus sees the same
+    /// transactions as the individual calls; backends that can should send
+    /// them as one transfer to save USB round trips.
+    fn write_then_read_register<T: Into<u8>>(
+        &mut self,
+        writes: &[BusWrite],
+        register: T,
+    ) -> Result<u32, Error> {
+        for write in writes {
+            match *write {
+                BusWrite::Register(r, v) => self.write_register(r, v)?,
+                BusWrite::Data(r, d) => self.write_data(r, d)?,
+            }
+        }
+        self.read_register(register)
     }
 
     /// Set the SPI bus clock frequency in kHz.

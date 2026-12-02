@@ -5,7 +5,7 @@ use libftd2xx::{DeviceInfo, Ft4232h, FtdiCommon, FtdiMpsse, MpsseCmdBuilder, Mps
 /// This backend provides direct FTDI MPSSE access for maximum performance.
 use std::time::Duration;
 
-use super::{GpioControl, RawSpiBackend, SpiBackend};
+use super::{BusWrite, GpioControl, RawSpiBackend, SpiBackend};
 use crate::error::Error;
 use crate::spi::protocol::constants::{Register, TransferOp};
 
@@ -101,6 +101,34 @@ impl FtdiBackend {
         command
     }
 
+    /// One SPI read transaction of a 32-bit register; the reply is 4 bytes.
+    fn read_register_command(bits: SpiPin, register: u8) -> Vec<u8> {
+        let builder = MpsseCmdBuilder::new()
+            // Assert ChipSelect
+            .set_gpio_lower((bits & !SpiPin::SS_N).bits(), Self::pin_directions().bits())
+            // Send command bits (2 bits: READ = 0x1)
+            .clock_bits_out(
+                libftd2xx::ClockBitsOut::LsbNeg,
+                TransferOp::Read.bits(),
+                TransferOp::bit_length(),
+            )
+            // Send register address (8 bits)
+            .clock_bits_out(libftd2xx::ClockBitsOut::LsbNeg, register, Register::bit_length());
+
+        let builder2 = MpsseCmdBuilder::new()
+            // Read 4 bytes of data
+            .clock_data_in(libftd2xx::ClockDataIn::LsbPos, 4)
+            // Release ChipSelect
+            .set_gpio_lower((bits | SpiPin::SS_N).bits(), Self::pin_directions().bits())
+            .send_immediate();
+
+        let mut command = builder.as_slice().to_vec();
+        // Clock 8 cycles (wait time for device to prepare response)
+        command.extend_from_slice(&[0x8F, 0x01, 0x00]);
+        command.extend_from_slice(builder2.as_slice());
+        command
+    }
+
     /// Set GPIO pins to specific absolute state
     fn set_data_bits_absolute(&mut self, state: SpiPin) -> Result<(), Error> {
         self.dev
@@ -166,42 +194,27 @@ impl SpiBackend for FtdiBackend {
     }
 
     fn read_register<T: Into<u8>>(&mut self, register: T) -> Result<u32, Error> {
+        self.write_then_read_register(&[], register)
+    }
+
+    fn write_then_read_register<T: Into<u8>>(
+        &mut self,
+        writes: &[BusWrite],
+        register: T,
+    ) -> Result<u32, Error> {
         let bits = self.get_data_bits();
-
-        let builder = MpsseCmdBuilder::new()
-            // Assert ChipSelect
-            .set_gpio_lower((bits & !SpiPin::SS_N).bits(), Self::pin_directions().bits())
-            // Send command bits (2 bits: READ = 0x1)
-            .clock_bits_out(
-                libftd2xx::ClockBitsOut::LsbNeg,
-                TransferOp::Read.bits(),
-                TransferOp::bit_length(),
-            )
-            // Send register address (8 bits)
-            .clock_bits_out(
-                libftd2xx::ClockBitsOut::LsbNeg,
-                register.into(),
-                Register::bit_length(),
-            );
-
-        let builder2 = MpsseCmdBuilder::new()
-            // Read 4 bytes of data
-            .clock_data_in(libftd2xx::ClockDataIn::LsbPos, 4)
-            // Release ChipSelect
-            .set_gpio_lower((bits | SpiPin::SS_N).bits(), Self::pin_directions().bits())
-            .send_immediate();
-
-        let mut final_cmd = vec![];
-        final_cmd.extend_from_slice(builder.as_slice());
-        // Clock 8 cycles (wait time for device to prepare response)
-        final_cmd.extend_from_slice(&[0x8F, 0x01, 0x00]);
-        final_cmd.extend_from_slice(builder2.as_slice());
-
-        self.dev.send(final_cmd.as_slice())?;
+        let mut command = Vec::new();
+        for write in writes {
+            match *write {
+                BusWrite::Register(r, v) => command.extend(Self::write_register_command(bits, r, v)),
+                BusWrite::Data(r, d) => command.extend(Self::write_data_command(bits, r, d)),
+            }
+        }
+        command.extend(Self::read_register_command(bits, register.into()));
+        self.dev.send(&command)?;
 
         let mut recv_buffer = [0u8; 4];
         self.dev.recv(&mut recv_buffer)?;
-
         Ok(u32::from_le_bytes(recv_buffer))
     }
 

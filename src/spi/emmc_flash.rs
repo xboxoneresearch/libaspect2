@@ -3,7 +3,7 @@
 //! Full MMC initialization and data transfer using the SpiBackend transport.
 //! Register indices correspond directly to SpiBackend register addresses.
 
-use super::backend::SpiBackend;
+use super::backend::{BusWrite, SpiBackend};
 use super::protocol::constants::{
     EraseType, Register, MmcInfo, MmcPresentState,
     commands::*, status::*, *,
@@ -173,6 +173,20 @@ impl<B: SpiBackend, C: ClockTrait + DelayNs + Clone> EmmcFlash<B, C> {
         clear: bool,
         timeout: Option<u32>,
     ) -> Result<(), Error> {
+        let first = self.read_reg(register)?;
+        self.poll_mask_from(first, register, mask, expected, clear, timeout)
+    }
+
+    /// [`Self::poll_mask`] starting from an already read `val`.
+    fn poll_mask_from(
+        &mut self,
+        mut val: u32,
+        register: Register,
+        mask: u32,
+        expected: u32,
+        clear: bool,
+        timeout: Option<u32>,
+    ) -> Result<(), Error> {
         let clock_clone = self.internal_clock.clone();
         let mut t = Timer::new(&clock_clone);
         let maybe_timer = timeout.map(|val| {
@@ -181,8 +195,6 @@ impl<B: SpiBackend, C: ClockTrait + DelayNs + Clone> EmmcFlash<B, C> {
         });
 
         loop {
-            let val = self.read_reg(register)?;
-
             if register == Register::InterruptStatus && val & ERROR_INTERRUPT != 0 {
                 // Clear the error so we don't loop on it
                 let _ = self.write_reg(Register::InterruptStatus, val);
@@ -199,7 +211,38 @@ impl<B: SpiBackend, C: ClockTrait + DelayNs + Clone> EmmcFlash<B, C> {
             {
                 return Err(Error::Timeout);
             }
+            val = self.read_reg(register)?;
         }
+    }
+
+    /// Perform `writes`, then poll INT_STATUS until every bit in `mask` is
+    /// set, without clearing. The writes share a USB transfer with the first
+    /// status read.
+    fn write_then_poll(&mut self, writes: &[BusWrite], mask: u32, timeout: u32) -> Result<(), Error> {
+        let first = self.backend.write_then_read_register(writes, Register::InterruptStatus)?;
+        self.poll_mask_from(first, Register::InterruptStatus, mask, mask, false, Some(timeout))
+    }
+
+    /// A failed multi-block transfer can leave Command Complete set, which a
+    /// following `command()` would take as its own completion.
+    fn clear_after_failure(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        if result.is_err() {
+            let _ = self.clear_interrupts();
+        }
+        result
+    }
+
+    /// Writes that start a multi-block data command at `lba`.
+    fn data_command(&self, cmd: u32, lba: u32, count: u16) -> [BusWrite<'static>; 4] {
+        [
+            BusWrite::Register(
+                Register::BlockSizeCount.into(),
+                ((count as u32) << 16) | (self.block_size & 0xFFF),
+            ),
+            BusWrite::Register(Register::InterruptStatus.into(), CLEAR_INTERRUPTS),
+            BusWrite::Register(Register::Argument.into(), lba),
+            BusWrite::Register(Register::CommandAndTransferMode.into(), cmd),
+        ]
     }
 
     fn poll_bit(
@@ -599,25 +642,22 @@ impl<B: SpiBackend, C: ClockTrait + DelayNs + Clone> EmmcFlash<B, C> {
             return self.read_page(start_lba, page);
         }
 
-        self.set_block_count(count as u16)?;
-        self.clear_interrupts()?;
+        let result = self.read_blocks(start_lba, buf, count);
+        self.clear_after_failure(result)
+    }
 
-        // CMD18 READ_MULTIPLE_BLOCK
-        self.write_reg(Register::Argument, start_lba)?;
-        self.write_reg(Register::CommandAndTransferMode, CMD18_READ_MULTIPLE_BLOCK)?;
-
-        // Command Complete
-        self.poll_bit(Register::InterruptStatus, CMD_COMPLETE, true, true, Some(1000))?;
-
-        // Buffer Read Ready (bit 5) (Note: Intentionally does not clear Buffer Read Ready bit)
-        self.poll_bit(Register::InterruptStatus, DATA_READ_READY, true, false, None)?;
+    fn read_blocks(&mut self, start_lba: u32, buf: &mut [u8], count: usize) -> Result<(), Error> {
+        // CMD18 READ_MULTIPLE_BLOCK, then wait for Command Complete and
+        // Buffer Read Ready. Buffer Read Ready is intentionally not cleared.
+        let setup = self.data_command(CMD18_READ_MULTIPLE_BLOCK, start_lba, count as u16);
+        self.write_then_poll(&setup, (1 << CMD_COMPLETE) | (1 << DATA_READ_READY), 5000)?;
 
         self.backend.read_data(Register::DataFifo, buf)?;
 
-        // Transfer Complete (bit 1)
-        self.poll_bit(Register::InterruptStatus, TRANSFER_COMPLETE, true, true, Some(5000))?;
-
-        Ok(())
+        // Command Complete is cleared with the Transfer Complete poll.
+        let clear = [BusWrite::Register(Register::InterruptStatus.into(), 1 << CMD_COMPLETE)];
+        self.write_then_poll(&clear, 1 << TRANSFER_COMPLETE, 5000)?;
+        self.write_reg(Register::InterruptStatus, 1 << TRANSFER_COMPLETE)
     }
 
     /// Write a single 512-byte block at the given LBA.
@@ -657,27 +697,34 @@ impl<B: SpiBackend, C: ClockTrait + DelayNs + Clone> EmmcFlash<B, C> {
             return self.write_page(start_lba, page);
         }
 
-        self.set_block_count(count as u16)?;
-        self.clear_interrupts()?;
+        let result = self.write_blocks(start_lba, buf, count);
+        self.clear_after_failure(result)
+    }
 
-        // CMD25 WRITE_MULTIPLE_BLOCK
-        self.write_reg(Register::Argument, start_lba)?;
-        self.write_reg(Register::CommandAndTransferMode, CMD25_WRITE_MULTIPLE_BLOCK)?;
+    fn write_blocks(&mut self, start_lba: u32, buf: &[u8], count: usize) -> Result<(), Error> {
+        // CMD25 WRITE_MULTIPLE_BLOCK, then wait for Command Complete and the
+        // first Buffer Write Ready.
+        let setup = self.data_command(CMD25_WRITE_MULTIPLE_BLOCK, start_lba, count as u16);
+        self.write_then_poll(&setup, (1 << CMD_COMPLETE) | (1 << DATA_WRITE_READY), 5000)?;
 
-        // Command Complete
-        self.poll_bit(Register::InterruptStatus, CMD_COMPLETE, true, true, Some(1000))?;
-
-        // The controller buffers one block; Buffer Write Ready (bit 4) is set again for each.
-        for block in buf.chunks(BLOCK_SIZE) {
-            // The card may be busy with garbage collection between blocks.
-            self.poll_bit(Register::InterruptStatus, DATA_WRITE_READY, true, true, Some(5000))?;
-            self.backend.write_data(Register::DataFifo, block)?;
+        // The controller buffers one block; Buffer Write Ready (bit 4) is set
+        // again for each. One transfer clears it, sends the block and reads
+        // the status for the next block, or for Transfer Complete after the
+        // last. The card may be busy with garbage collection between blocks.
+        let status = Register::InterruptStatus.into();
+        for (i, block) in buf.chunks(BLOCK_SIZE).enumerate() {
+            let next = if i + 1 == count { TRANSFER_COMPLETE } else { DATA_WRITE_READY };
+            let writes = [
+                BusWrite::Register(status, 1 << CMD_COMPLETE),
+                BusWrite::Register(status, 1 << DATA_WRITE_READY),
+                BusWrite::Data(Register::DataFifo.into(), block),
+            ];
+            // Command Complete is cleared with the first block only.
+            let writes = if i == 0 { &writes[..] } else { &writes[1..] };
+            self.write_then_poll(writes, 1 << next, 5000)?;
         }
 
-        // Transfer Complete (bit 1)
-        self.poll_bit(Register::InterruptStatus, TRANSFER_COMPLETE, true, true, Some(5000))?;
-
-        Ok(())
+        self.write_reg(Register::InterruptStatus, 1 << TRANSFER_COMPLETE)
     }
 
     // -----------------------------------------------------------------------
@@ -872,33 +919,74 @@ mod tests {
         Write { register: u8, data: u32 },
         Read { register: u8 },
         Data { register: u8, len: usize },
+        ReadData { register: u8, len: usize },
     }
 
-    /// Reports every interrupt-status bit except errors and logs bus operations.
+    /// Reports every interrupt-status bit except errors (or every bit when
+    /// `fail` is set), logs bus operations and counts USB transfers: a round
+    /// trip per read, a send per write outside `write_then_read_register`.
+    #[derive(Default)]
     struct RecordingBackend {
         log: Vec<BusOp>,
+        round_trips: usize,
+        sends: usize,
+        batching: bool,
+        fail: bool,
+    }
+
+    impl RecordingBackend {
+        fn transfer(&mut self, round_trip: bool) {
+            if self.batching {
+                return;
+            }
+            if round_trip { self.round_trips += 1 } else { self.sends += 1 }
+        }
     }
 
     impl SpiBackend for RecordingBackend {
         fn write_register<T: Into<u8>>(&mut self, register: T, data: u32) -> Result<(), Error> {
             self.log.push(BusOp::Write { register: register.into(), data });
+            self.transfer(false);
             Ok(())
         }
 
         fn read_register<T: Into<u8>>(&mut self, register: T) -> Result<u32, Error> {
             let register = register.into();
             self.log.push(BusOp::Read { register });
-            Ok(if register == Register::InterruptStatus.into() { 0x7fff } else { 0 })
+            self.transfer(true);
+            let status = if self.fail { 0xffff } else { 0x7fff };
+            Ok(if register == Register::InterruptStatus.into() { status } else { 0 })
         }
 
-        fn read_data<T: Into<u8>>(&mut self, _register: T, buffer: &mut [u8]) -> Result<(), Error> {
+        fn read_data<T: Into<u8>>(&mut self, register: T, buffer: &mut [u8]) -> Result<(), Error> {
+            self.log.push(BusOp::ReadData { register: register.into(), len: buffer.len() });
+            self.transfer(true);
             buffer.fill(0);
             Ok(())
         }
 
         fn write_data<T: Into<u8> + Copy>(&mut self, register: T, buffer: &[u8]) -> Result<(), Error> {
             self.log.push(BusOp::Data { register: register.into(), len: buffer.len() });
+            self.transfer(false);
             Ok(())
+        }
+
+        fn write_then_read_register<T: Into<u8>>(
+            &mut self,
+            writes: &[BusWrite],
+            register: T,
+        ) -> Result<u32, Error> {
+            self.batching = true;
+            for write in writes {
+                match *write {
+                    BusWrite::Register(r, v) => self.write_register(r, v)?,
+                    BusWrite::Data(r, d) => self.write_data(r, d)?,
+                }
+            }
+            let value = self.read_register(register);
+            self.batching = false;
+            self.round_trips += 1;
+            value
         }
 
         fn reset(&mut self) -> Result<(), Error> {
@@ -916,8 +1004,7 @@ mod tests {
 
     #[test]
     fn test_write_pages_waits_for_buffer_before_each_block() {
-        let backend = RecordingBackend { log: Vec::new() };
-        let mut flash = EmmcFlash::new(backend, MockClock);
+        let mut flash = EmmcFlash::new(RecordingBackend::default(), MockClock);
 
         flash.write_pages(0, &[0u8; 3 * BLOCK_SIZE], 3).unwrap();
 
@@ -934,6 +1021,66 @@ mod tests {
             assert_eq!(log[i], block);
             assert_eq!(log[i - 1], ready_clear);
         }
+    }
+
+    #[test]
+    fn test_write_pages_costs_one_round_trip_per_block() {
+        let mut flash = EmmcFlash::new(RecordingBackend::default(), MockClock);
+        flash.write_pages(0, &[0u8; 3 * BLOCK_SIZE], 3).unwrap();
+        // Command setup with the first status read, then one per block;
+        // only the final Transfer Complete clear goes out alone.
+        assert_eq!((flash.backend.round_trips, flash.backend.sends), (4, 1));
+        assert_eq!(
+            flash.backend.log.last(),
+            Some(&BusOp::Write {
+                register: Register::InterruptStatus.into(),
+                data: 1 << TRANSFER_COMPLETE,
+            })
+        );
+    }
+
+    #[test]
+    fn test_read_pages_batches_command_setup() {
+        let mut flash = EmmcFlash::new(RecordingBackend::default(), MockClock);
+        flash.read_pages(7, &mut [0u8; 2 * BLOCK_SIZE], 2).unwrap();
+        let status = Register::InterruptStatus.into();
+        let write = |register: Register, data| BusOp::Write { register: register.into(), data };
+        assert_eq!(
+            flash.backend.log,
+            [
+                write(Register::BlockSizeCount, 2 << 16),
+                write(Register::InterruptStatus, CLEAR_INTERRUPTS),
+                write(Register::Argument, 7),
+                write(Register::CommandAndTransferMode, CMD18_READ_MULTIPLE_BLOCK),
+                BusOp::Read { register: status },
+                BusOp::ReadData { register: Register::DataFifo.into(), len: 2 * BLOCK_SIZE },
+                write(Register::InterruptStatus, 1 << CMD_COMPLETE),
+                BusOp::Read { register: status },
+                write(Register::InterruptStatus, 1 << TRANSFER_COMPLETE),
+            ]
+        );
+        assert_eq!((flash.backend.round_trips, flash.backend.sends), (3, 1));
+    }
+
+    #[test]
+    fn test_failed_multi_block_transfer_clears_interrupts() {
+        let clear_all = BusOp::Write {
+            register: Register::InterruptStatus.into(),
+            data: CLEAR_INTERRUPTS,
+        };
+        let failing = || {
+            EmmcFlash::new(RecordingBackend { fail: true, ..Default::default() }, MockClock)
+        };
+
+        let mut flash = failing();
+        let result = flash.write_pages(0, &[0u8; 2 * BLOCK_SIZE], 2);
+        assert!(matches!(result, Err(Error::MmcHardwareError { .. })));
+        assert_eq!(flash.backend.log.last(), Some(&clear_all));
+
+        let mut flash = failing();
+        let result = flash.read_pages(0, &mut [0u8; 2 * BLOCK_SIZE], 2);
+        assert!(matches!(result, Err(Error::MmcHardwareError { .. })));
+        assert_eq!(flash.backend.log.last(), Some(&clear_all));
     }
 
     #[test]
