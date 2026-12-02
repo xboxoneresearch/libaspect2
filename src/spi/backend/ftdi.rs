@@ -40,8 +40,6 @@ pub struct FtdiBackend {
     cached_pins: SpiPin,
 }
 
-const WRITE_TRANSACTION_BYTES: usize = 19;
-
 impl FtdiBackend {
     /// Create a new FTDI backend with the specified device
     pub fn new(dev: Ft4232h) -> Self {
@@ -72,7 +70,6 @@ impl FtdiBackend {
     }
 
     /// One SPI write transaction: chip select, WRITE, register address, 32-bit word.
-    /// The MPSSE commands for it take WRITE_TRANSACTION_BYTES bytes.
     fn write_register_command(bits: SpiPin, register: u8, data: u32) -> Vec<u8> {
         MpsseCmdBuilder::new()
             .set_gpio_lower((bits & !SpiPin::SS_N).bits(), Self::pin_directions().bits())
@@ -88,17 +85,29 @@ impl FtdiBackend {
             .to_vec()
     }
 
-    /// The bus sees one write transaction per 4-byte word, as with write_register.
-    /// Sending them as one USB transfer avoids a USB round trip per word.
+    /// One SPI write transaction carrying the whole buffer, padded to
+    /// whole 32-bit words, like `write_register` with a longer payload.
     fn write_data_command(bits: SpiPin, register: u8, buffer: &[u8]) -> Vec<u8> {
-        let words = buffer.len().div_ceil(4);
-        let mut command = Vec::with_capacity(words * WRITE_TRANSACTION_BYTES);
-        for chunk in buffer.chunks(4) {
-            let mut word = [0u8; 4];
-            word[..chunk.len()].copy_from_slice(chunk);
-            command.extend(Self::write_register_command(bits, register, u32::from_le_bytes(word)));
+        let mut data = buffer.to_vec();
+        data.resize(buffer.len().next_multiple_of(4), 0);
+        let mut builder = MpsseCmdBuilder::new()
+            .set_gpio_lower((bits & !SpiPin::SS_N).bits(), Self::pin_directions().bits())
+            .clock_bits_out(
+                libftd2xx::ClockBitsOut::LsbNeg,
+                TransferOp::Write.bits(),
+                TransferOp::bit_length(),
+            )
+            .clock_bits_out(libftd2xx::ClockBitsOut::LsbNeg, register, Register::bit_length());
+        // One MPSSE data command clocks at most 64 KiB; consecutive ones
+        // continue the same transaction.
+        const MPSSE_MAX_DATA: usize = 0x1_0000;
+        for chunk in data.chunks(MPSSE_MAX_DATA) {
+            builder = builder.clock_data_out(libftd2xx::ClockDataOut::LsbNeg, chunk);
         }
-        command
+        builder
+            .set_gpio_lower((bits | SpiPin::SS_N).bits(), Self::pin_directions().bits())
+            .as_slice()
+            .to_vec()
     }
 
     /// One SPI read transaction of a 32-bit register; the reply is 4 bytes.
@@ -443,13 +452,27 @@ mod tests {
     }
 
     #[test]
-    fn test_write_data_is_one_transaction_per_word() {
-        let mut expected = WORD_0X04030201_TO_0X20.to_vec();
-        expected.extend(FtdiBackend::write_register_command(IDLE_PINS, 0x20, 0x0000_0605));
+    fn test_write_data_is_one_transaction() {
+        // CS low, WRITE (2 bits), register (8 bits), data padded to whole
+        // words, CS high.
+        let expected = [
+            0x80, 0xa0, 0xab, 0x1b, 0x01, 0x02, 0x1b, 0x07, 0x20, 0x19, 0x07, 0x00, 0x01, 0x02,
+            0x03, 0x04, 0x05, 0x06, 0x00, 0x00, 0x80, 0xa8, 0xab,
+        ];
         assert_eq!(
             FtdiBackend::write_data_command(IDLE_PINS, 0x20, &[1, 2, 3, 4, 5, 6]),
             expected
         );
+    }
+
+    #[test]
+    fn test_write_data_splits_long_payload_within_one_transaction() {
+        let command = FtdiBackend::write_data_command(IDLE_PINS, 0x20, &[0xAA; 0x1_0004]);
+        let first = 9;
+        let second = first + 3 + 0x1_0000;
+        assert_eq!(command[first..first + 3], [0x19, 0xff, 0xff]);
+        assert_eq!(command[second..second + 3], [0x19, 0x03, 0x00]);
+        assert_eq!(command[second + 7..], [0x80, 0xa8, 0xab]);
     }
 
     #[test]
