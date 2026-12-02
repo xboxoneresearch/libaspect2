@@ -3,7 +3,7 @@ use libftd2xx::{DeviceInfo, Ft4232h, FtdiCommon, FtdiMpsse, MpsseCmdBuilder, Mps
 /// FTDI backend implementation using libftd2xx
 ///
 /// This backend provides direct FTDI MPSSE access for maximum performance.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{BusWrite, GpioControl, RawSpiBackend, SpiBackend};
 use crate::error::Error;
@@ -39,6 +39,9 @@ pub struct FtdiBackend {
     /// Cached GPIO pin state — avoids a USB round-trip per register access.
     cached_pins: SpiPin,
 }
+
+/// How long `recv_polled` polls before falling back to a blocking read.
+const RECV_POLL_LIMIT: Duration = Duration::from_millis(100);
 
 impl FtdiBackend {
     /// Create a new FTDI backend with the specified device
@@ -138,6 +141,18 @@ impl FtdiBackend {
         command
     }
 
+    /// Receive `buf.len()` bytes, polling the receive queue until they have
+    /// arrived. A blocking read issued before the reply arrives returns about
+    /// 1 ms late, which dominates small transfers that wait on SPI clocking.
+    fn recv_polled(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        let deadline = Instant::now() + RECV_POLL_LIMIT;
+        while self.dev.queue_status()? < buf.len() && Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        self.dev.recv(buf)?;
+        Ok(())
+    }
+
     /// Set GPIO pins to specific absolute state
     fn set_data_bits_absolute(&mut self, state: SpiPin) -> Result<(), Error> {
         self.dev
@@ -223,7 +238,7 @@ impl SpiBackend for FtdiBackend {
         self.dev.send(&command)?;
 
         let mut recv_buffer = [0u8; 4];
-        self.dev.recv(&mut recv_buffer)?;
+        self.recv_polled(&mut recv_buffer)?;
         Ok(u32::from_le_bytes(recv_buffer))
     }
 
